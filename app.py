@@ -1,10 +1,11 @@
+# --- Imports ---
 import streamlit as st
 import pandas as pd
 import os
 from PIL import Image
 
-# --- CONFIG & STYLING ---
-st.set_page_config(page_title="Quick Catalog", layout="wide")
+# --- Config, Styling & Some initiaitons ---
+st.set_page_config(page_title="Mayur Electronics and Electricals", layout="wide")
 ADMIN_PASSWORD = st.secrets["password"]
 
 CSV_FILE = 'inventory.csv'
@@ -12,11 +13,11 @@ IMG_DIR = 'product_images'
 
 # Initialize Session States
 if 'logged_in' not in st.session_state:
-    st.session_state['logged_in'] = False
+    st.session_state['logged_in'] = False                 # Remembers if user is logged in
 if 'viewing_login' not in st.session_state:
-    st.session_state['viewing_login'] = False
+    st.session_state['viewing_login'] = False             # Remembers if user on log in page
 
-# Initialize CSV if it doesn't exist
+# Initialize CSV, paths if they doesn't exist
 if not os.path.exists(CSV_FILE):
     df = pd.DataFrame(columns=['Name', 'Status', 'MRP', 'Image_Path'])
     df.to_csv(CSV_FILE, index=False)
@@ -26,57 +27,59 @@ if not os.path.exists(IMG_DIR):
 
 # --- DATA FUNCTIONS ---
 def get_data():
-    return pd.read_csv(CSV_FILE)
+    return pd.read_csv(CSV_FILE, keep_default_na=False)
 
 def save_data(df):
-    """Saves the current DataFrame back to the inventory.csv file."""
     df.to_csv(CSV_FILE, index=False)
 
+def is_valid_image(uploaded_file):
+    if uploaded_file.size > 1 * 1024 * 1024:
+        st.error("Image size must be less than 1 MB. Please upload a smaller image.")
+        return False
+    return True
+
 def add_item(name, status, mrp, img_file):
+    ''' Add a new item in inventory'''
+    # Save image
     img_path = os.path.join(IMG_DIR, img_file.name)
     with open(img_path, "wb") as f:
         f.write(img_file.getbuffer())
     
+    # Append and save updated data
     df = get_data()
     new_row = pd.DataFrame([[name, status, mrp, img_path]], columns=df.columns)
     df = pd.concat([df, new_row], ignore_index=True)
-    df.to_csv(CSV_FILE, index=False)
+    save_data(df)
 
 def process_image(uploaded_file, product_name):
     """Resizes image and pads it into a square to ensure perfect alignment."""
     img = Image.open(uploaded_file)
     img.convert("RGB") # Ensures consistent color mode
     
-    # 1. Define our standard square size
+    # 1. Resize the image to fit within a square while keeping aspect ratio
     size = (800, 800)
-    
-    # 2. Resize the image to fit within that square while keeping aspect ratio
     img.thumbnail(size, Image.Resampling.LANCZOS)
     
-    # 3. Create a new white background square
+    # 2. Center the image on a new white background square
     new_img = Image.new("RGB", size, (255, 255, 255))
-    
-    # 4. Center the image on the white square
     upper_left = (
         (size[0] - img.size[0]) // 2,
         (size[1] - img.size[1]) // 2
     )
     new_img.paste(img, upper_left)
     
-    # 5. Save with the product name
+    # 3. Save with the product name
     ext = "jpg" # Forcing jpg for consistency
     clean_name = product_name.replace(" ", "_")
     filename = f"{clean_name}.{ext}"
     path = os.path.join(IMG_DIR, filename)
-    
     new_img.save(path, "JPEG", quality=85, optimize=True)
     return path
 
-# ---- UI ----
+# --- DYNAMIC SIDEBAR ---
 st.sidebar.title("Mayur Electronics")
 
-# --- DYNAMIC SIDEBAR ---
-# If logged in, they see both options. If not, only the Catalog.
+# If logged in, they see admin options. If not, only the Catalog.
 menu_options = ["View Catalog"]
 if st.session_state['logged_in']:
     menu_options.append("Manage Inventory")
@@ -96,8 +99,7 @@ else:
         st.rerun()
 
 # --- PAGE LOGIC ---
-
-# SHOW LOGIN FORM
+# LOGIN PAGE
 if st.session_state['viewing_login'] and not st.session_state['logged_in']:
     st.title("Admin Login")
     with st.form("login_form"):
@@ -114,13 +116,13 @@ if st.session_state['viewing_login'] and not st.session_state['logged_in']:
         st.session_state['viewing_login'] = False
         st.rerun()
 
-# Public Catalog page
+# Public: Catalog page
 elif menu == "View Catalog":
-    st.title("Shop Catalog")
+    st.title("Catalog")
     df = get_data()
     
     if df.empty:
-        st.warning("Catalog is empty. Add items in 'Manage Inventory'.")
+        st.warning("Catalog is empty.")
     else:
         # Search Bar
         search = st.text_input("Search products...", "")
@@ -131,15 +133,20 @@ elif menu == "View Catalog":
             with cols[i % 4]:
                 st.image(row['Image_Path'], use_container_width=True)
                 st.subheader(row['Name'])
-                st.write(f"₹ {row['MRP']:.2f}")
-                # Visual Stock Indicator
-                if row['Status'] == "In Stock":
-                    st.success("In Stock")
+                if str(row['MRP']).upper() == "N/A":
+                    st.write("**MRP:** N/A")
                 else:
+                    st.write(f"**MRP:** ₹ {float(row['MRP']):.2f}")
+                if row['Status'] == "In Stock": # Visual Stock Indicator
+                    st.success("In Stock")
+                elif row['Status'] == "Out of Stock":
                     st.error("Out of Stock")
+                else:
+                    st.info("Stock Status: N/A")
                 
                 st.markdown("---")
-# PRIVATE Manage inventory
+
+# ADMIN: Manage inventory
 elif menu == "Manage Inventory" and st.session_state['logged_in']:
     st.title("Inventory Manager")
     df = get_data()
@@ -150,12 +157,16 @@ elif menu == "Manage Inventory" and st.session_state['logged_in']:
     with tab1:
         with st.form("add_form", clear_on_submit=True):
             name = st.text_input("Product Name")
-            status = st.selectbox("Status", ["In Stock", "Out of Stock"])
-            mrp = st.number_input("MRP", min_value=0.0, step = 0.01, format="%.2f")
+            status = st.selectbox("Status", ["In Stock", "Out of Stock", "N/A"])
+            mrp_type = st.selectbox("MRP", ["Enter Price", "N/A"])
+            if mrp_type == "Enter Price":
+                mrp = st.number_input("Enter MRP", min_value=0.0, step=0.01, format="%.2f")
+            else:
+                mrp = "N/A"
             img = st.file_uploader("Upload Image", type=['jpg', 'png', 'jpeg'])
             
             if st.form_submit_button("Add Product"):
-                if name and img:
+                if name and img and is_valid_image(img):
                     if name.lower() in df['Name'].str.lower().values:
                         st.error(f"Error: Product '{name}' already exists!")
                     else:
@@ -182,15 +193,41 @@ elif menu == "Manage Inventory" and st.session_state['logged_in']:
 
             col1, col2 = st.columns(2)
             with col1:
-                new_price = st.number_input("Update Price", value = float(df.at[product_index, 'MRP']), step=0.01)
-                new_status = st.selectbox("Update Status", ["In Stock", "Out of Stock"], 
-                                          index=0 if current_row['Status'] == "In Stock" else 1)
+                # MRP selection
+                current_mrp = str(current_row['MRP'])
+
+                mrp_type = st.selectbox("Update MRP", 
+                                        ["Enter Price", "N/A"], 
+                                        index=1 if current_mrp.upper() == "N/A" else 0
+                                        )
+
+                if mrp_type == "Enter Price":
+                    try:
+                        default_price = float(current_mrp) if current_mrp.upper() != "N/A" else 0.0
+                    except ValueError:
+                        default_price = 0.0
+                    new_price = st.number_input("New Price", min_value=0.0, value=default_price, step=0.01, format="%.2f")
+                else:
+                    new_price = "N/A"
+
+                # Stock status selection
+                status_options = ["In Stock", "Out of Stock", "N/A"]
+                current_status = current_row['Status']
+
+                new_status = st.selectbox("Update Status", 
+                                            status_options, 
+                                            index=status_options.index(current_status) if current_status in status_options else 2
+                                        )
+
                 new_img = st.file_uploader("Replace Image (Optional)", type=['jpg', 'png', 'jpeg'])
             
             with col2:
                 st.write("### Actions")
                 if st.button("Save Changes"):
+                    if new_img and not is_valid_image(new_img):
+                        st.stop()
                     df.at[product_index, 'Status'] = new_status
+                    df.at[product_index, 'MRP'] = new_price
                     if new_img:
                         new_img_path = os.path.join(IMG_DIR, new_img.name)
                         with open(new_img_path, "wb") as f:
