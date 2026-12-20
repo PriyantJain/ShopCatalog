@@ -2,9 +2,7 @@
 .streamlit/secrets.toml
 
 # --- Local Data ---
-# Exclude the actual product images and CSV to keep the repo light
-product_images/
-inventory.csv
+# Including local data as ssh is not allowed
 
 # --- Python Environment ---
 # Exclude virtual environments and cache
