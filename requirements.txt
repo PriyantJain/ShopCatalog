@@ -1,0 +1,4 @@
+streamlit
+pandas
+Pillow
+supabase>=2,<3

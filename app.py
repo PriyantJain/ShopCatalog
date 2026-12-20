@@ -1,15 +1,30 @@
 # --- Imports ---
+import io
 import streamlit as st
 import pandas as pd
-import os
+import uuid
 from PIL import Image
+from supabase import create_client
 
-# --- Config, Styling & Some initiaitons ---
+# --- Config, Styling & Some initializations ---
 st.set_page_config(page_title="Mayur Electronics and Electricals", layout="wide")
 ADMIN_PASSWORD = st.secrets["password"]
 
-CSV_FILE = 'inventory.csv'
-IMG_DIR = 'product_images'
+TABLE_NAME = "inventory"
+IMAGE_BUCKET = "uploads"
+PRODUCT_COLUMNS = ["key_index", "Name", "Status", "MRP", "Image_Path"]
+
+try:
+    SUPABASE_URL = st.secrets["SUPABASE_URL"]
+    SUPABASE_SERVICE_ROLE_KEY = st.secrets["SUPABASE_SERVICE_ROLE_KEY"]
+except KeyError:
+    st.error(
+        "Missing Supabase configuration. Add `supabase.url` and "
+        "`supabase.service_role_key` to Streamlit secrets."
+    )
+    st.stop()
+
+supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 
 # Initialize Session States
 if 'logged_in' not in st.session_state:
@@ -17,20 +32,37 @@ if 'logged_in' not in st.session_state:
 if 'viewing_login' not in st.session_state:
     st.session_state['viewing_login'] = False             # Remembers if user on log in page
 
-# Initialize CSV, paths if they doesn't exist
-if not os.path.exists(CSV_FILE):
-    df = pd.DataFrame(columns=['Name', 'Status', 'MRP', 'Image_Path'])
-    df.to_csv(CSV_FILE, index=False)
-
-if not os.path.exists(IMG_DIR):
-    os.makedirs(IMG_DIR)
-
 # --- DATA FUNCTIONS ---
 def get_data():
-    return pd.read_csv(CSV_FILE, keep_default_na=False)
+    response = (
+        supabase.table(TABLE_NAME)
+        .select("*")
+        .order("key_index")
+        .execute()
+    )
+    return pd.DataFrame(response.data or [], columns=PRODUCT_COLUMNS)
 
 def save_data(df):
-    df.to_csv(CSV_FILE, index=False)
+    existing_df = get_data()
+    existing_ids = set(existing_df["key_index"].dropna().astype(int))
+    retained_ids = set(df["key_index"].dropna().astype(int))
+
+    for key_index in existing_ids - retained_ids:
+        supabase.table(TABLE_NAME).delete().eq("key_index", key_index).execute()
+
+    for _, row in df.iterrows():
+        product = {
+            "Name": row["Name"],
+            "Status": row["Status"],
+            "MRP": str(row["MRP"]),
+            "Image_Path": row["Image_Path"],
+        }
+        if pd.isna(row["key_index"]):
+            supabase.table(TABLE_NAME).insert(product).execute()
+        else:
+            supabase.table(TABLE_NAME).update(product).eq(
+                "key_index", int(row["key_index"])
+            ).execute()
 
 def is_valid_image(uploaded_file):
     if uploaded_file.size > 1 * 1024 * 1024:
@@ -38,23 +70,46 @@ def is_valid_image(uploaded_file):
         return False
     return True
 
-def add_item(name, status, mrp, img_file):
-    ''' Add a new item in inventory'''
-    # Save image
-    img_path = os.path.join(IMG_DIR, img_file.name)
-    with open(img_path, "wb") as f:
-        f.write(img_file.getbuffer())
-    
-    # Append and save updated data
-    df = get_data()
-    new_row = pd.DataFrame([[name, status, mrp, img_path]], columns=df.columns)
-    df = pd.concat([df, new_row], ignore_index=True)
-    save_data(df)
+def normalize_image_path(image_path):
+    if pd.isna(image_path):
+        return ""
+    return str(image_path).replace("\\", "/").lstrip("/")
 
-def process_image(uploaded_file, product_name):
+def get_image_url(image_path):
+    storage_path = normalize_image_path(image_path)
+    return supabase.storage.from_(IMAGE_BUCKET).get_public_url(storage_path)
+
+def delete_image_if_unused(image_path, df):
+    storage_path = normalize_image_path(image_path)
+    if not storage_path.startswith("products/"):
+        return
+    remaining_paths = df["Image_Path"].map(normalize_image_path)
+    if storage_path not in remaining_paths.values:
+        supabase.storage.from_(IMAGE_BUCKET).remove([storage_path])
+
+def upload_image(image_bytes):
+    storage_path = f"products/{uuid.uuid4().hex}.jpg"
+    supabase.storage.from_(IMAGE_BUCKET).upload(
+        storage_path,
+        image_bytes,
+        {"content-type": "image/jpeg", "upsert": "true"},
+    )
+    return storage_path
+
+def add_item(name, status, mrp, img_file):
+    image_path = upload_image(process_image(img_file))
+    supabase.table(TABLE_NAME).insert(
+        {
+            "Name": name,
+            "Status": status,
+            "MRP": str(mrp),
+            "Image_Path": image_path,
+        }
+    ).execute()
+
+def process_image(uploaded_file):
     """Resizes image and pads it into a square to ensure perfect alignment."""
-    img = Image.open(uploaded_file)
-    img.convert("RGB") # Ensures consistent color mode
+    img = Image.open(uploaded_file).convert("RGB")
     
     # 1. Resize the image to fit within a square while keeping aspect ratio
     size = (800, 800)
@@ -68,13 +123,10 @@ def process_image(uploaded_file, product_name):
     )
     new_img.paste(img, upper_left)
     
-    # 3. Save with the product name
-    ext = "jpg" # Forcing jpg for consistency
-    clean_name = product_name.replace(" ", "_")
-    filename = f"{clean_name}.{ext}"
-    path = os.path.join(IMG_DIR, filename)
-    new_img.save(path, "JPEG", quality=85, optimize=True)
-    return path
+    # 3. Encode as JPEG for consistent storage
+    image_buffer = io.BytesIO()
+    new_img.save(image_buffer, "JPEG", quality=85, optimize=True)
+    return upload_image(image_buffer.getvalue())
 
 # --- DYNAMIC SIDEBAR ---
 st.sidebar.title("Mayur Electronics")
@@ -131,7 +183,7 @@ elif menu == "View Catalog":
         cols = st.columns(4, vertical_alignment="center") # 4 items per row
         for i, row in filtered_df.iterrows():
             with cols[i % 4]:
-                st.image(row['Image_Path'], use_container_width=True)
+                st.image(get_image_url(row['Image_Path']), use_container_width=True)
                 st.subheader(row['Name'])
                 if str(row['MRP']).upper() == "N/A":
                     st.write("**MRP:** N/A")
@@ -170,8 +222,8 @@ elif menu == "Manage Inventory" and st.session_state['logged_in']:
                     if name.lower() in df['Name'].str.lower().values:
                         st.error(f"Error: Product '{name}' already exists!")
                     else:
-                        img_path = process_image(img, name)
-                        new_row = pd.DataFrame([[name, status, mrp, img_path]], columns=df.columns)
+                        img_path = process_image(img)
+                        new_row = pd.DataFrame([[None, name, status, mrp, img_path]], columns=df.columns)
                         df = pd.concat([df, new_row], ignore_index=True)
                         save_data(df)
                         st.success(f"Successfully added {name}")
@@ -189,7 +241,7 @@ elif menu == "Manage Inventory" and st.session_state['logged_in']:
             current_row = df.iloc[product_index]
 
             st.write(f"**Current Status:** {current_row['Status']}")
-            st.image(current_row['Image_Path'], width=150)
+            st.image(get_image_url(current_row['Image_Path']), width=150)
 
             col1, col2 = st.columns(2)
             with col1:
@@ -226,23 +278,22 @@ elif menu == "Manage Inventory" and st.session_state['logged_in']:
                 if st.button("Save Changes"):
                     if new_img and not is_valid_image(new_img):
                         st.stop()
+                    old_image_path = df.at[product_index, 'Image_Path']
                     df.at[product_index, 'Status'] = new_status
                     df.at[product_index, 'MRP'] = new_price
                     if new_img:
-                        new_img_path = os.path.join(IMG_DIR, new_img.name)
-                        with open(new_img_path, "wb") as f:
-                            f.write(new_img.getbuffer())
-                        df.at[product_index, 'Image_Path'] = new_img_path
+                        df.at[product_index, 'Image_Path'] = process_image(new_img)
                     
                     save_data(df)
+                    if new_img:
+                        delete_image_if_unused(old_image_path, df)
                     st.success("Updated successfully!")
                     st.rerun()
 
                 if st.checkbox(f"Confirm Delete {selected_product}"):
                     if st.button("Delete", type="primary"):
-                        # Delete the file from folder
-                        if os.path.exists(df.at[product_index, 'Image_Path']):
-                            os.remove(df.at[product_index, 'Image_Path'])
+                        old_image_path = df.at[product_index, 'Image_Path']
                         df = df.drop(product_index)
                         save_data(df)
+                        delete_image_if_unused(old_image_path, df)
                         st.rerun()

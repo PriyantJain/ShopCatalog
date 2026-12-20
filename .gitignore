@@ -3,6 +3,8 @@
 
 # --- Local Data ---
 # Including local data as ssh is not allowed
+/inventory.csv
+/product_images/
 
 # --- Python Environment ---
 # Exclude virtual environments and cache
